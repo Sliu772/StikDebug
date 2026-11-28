@@ -2803,13 +2803,12 @@ struct LocationSimulationView: View {
         return (try? encoder.encode(backup)) ?? Data()
     }
 
-    private func importBackup(_ result: Result<[URL], Error>) {
+    private func importBackup(_ result: Result<URL, Error>) {
         switch result {
         case .failure(let error):
             backupMessage = error.localizedDescription
             showBackupMessage = true
-        case .success(let urls):
-            guard let url = urls.first else { return }
+        case .success(let url):
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
