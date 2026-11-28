@@ -16,8 +16,11 @@ jobs:
         run: xcodebuild -version
 
       - name: Build archive (unsigned)
+        shell: bash
         run: |
+          set -o pipefail
           xcodebuild clean archive \
+            -quiet \
             -project StikDebug.xcodeproj \
             -scheme "StikDebug" \
             -configuration Debug \
@@ -29,7 +32,12 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             SWIFT_OPTIMIZATION_LEVEL="-Onone" \
-            IPHONEOS_DEPLOYMENT_TARGET=17.4
+            IPHONEOS_DEPLOYMENT_TARGET=17.4 \
+            2>&1 | tee build.log || {
+              echo "=========== COMPILER ERRORS ==========="
+              grep -E "error:" build.log | sort -u | head -40
+              exit 1
+            }
 
       - name: Package IPA
         run: |
@@ -43,3 +51,11 @@ jobs:
           name: StikDebug-fork-ipa
           path: StikDebug-fork.ipa
           retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
