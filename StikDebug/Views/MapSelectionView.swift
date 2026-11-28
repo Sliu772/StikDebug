@@ -9,6 +9,7 @@ import SwiftUI
 import MapKit
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 
 private struct CoordinateSnapshot: Equatable {
     let latitude: Double
@@ -50,6 +51,10 @@ private enum RouteSimulationDefaults {
 private struct RoutePlaybackSample {
     let coordinate: CLLocationCoordinate2D
     let delayFromPrevious: TimeInterval
+    /// True where the route reaches a junction (the end of a MapKit step).
+    var isIntersection = false
+    /// True on the last sample of a leg that ends at a real place (gas station, shop...).
+    var isPlaceStop = false
 }
 
 private enum RouteLoopMode: String, CaseIterable, Identifiable {
@@ -136,7 +141,133 @@ private final class OneShotLocationProvider: NSObject, CLLocationManagerDelegate
     }
 }
 
-private struct TrailPoint: Equatable {
+/// Local notifications for events that matter when the screen is locked.
+private enum WanderNotifier {
+    static func notify(_ title: String, _ body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                post(center, title, body)
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { post(center, title, body) }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private static func post(_ center: UNUserNotificationCenter, _ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+}
+
+private func formatDuration(_ seconds: TimeInterval) -> String {
+    let minutes = Int((seconds / 60).rounded())
+    if minutes >= 60 {
+        return "\(minutes / 60) h \(String(format: "%02d", minutes % 60)) min"
+    }
+    return "\(max(minutes, 0)) min"
+}
+
+/// Totals for a finished run, worked out from its trail.
+private struct TripSummary {
+    let distance: Double
+    let total: TimeInterval
+    let moving: TimeInterval
+
+    init?(points: [TrailPoint]) {
+        guard points.count > 1, let first = points.first, let last = points.last else { return nil }
+        var distance = 0.0
+        var moving = 0.0
+        for index in 1..<points.count {
+            distance += metersBetween(points[index - 1].coordinate, points[index].coordinate)
+            let gap = points[index].time.timeIntervalSince(points[index - 1].time)
+            if gap <= 20 { moving += gap }
+        }
+        self.distance = distance
+        self.total = last.time.timeIntervalSince(first.time)
+        self.moving = moving
+    }
+
+    var text: String {
+        let stopped = max(0, total - moving)
+        let average = moving > 0 ? distance / moving * 3.6 : 0
+        return String(format: "Distance: %.1f km", distance / 1000)
+            + "\nTotal time: \(formatDuration(total))"
+            + "\nMoving: \(formatDuration(moving)) · Stopped: \(formatDuration(stopped))"
+            + String(format: "\nAverage moving speed: %.0f km/h", average)
+    }
+}
+
+private struct WanderBackup: Codable {
+    var version = 1
+    var zones: [WanderZone]
+    var profiles: [WanderProfile]
+    var radius: Double
+    var speedFactor: Double
+    var humanize: Bool
+    var travelFromHere: Bool
+    var transport: String
+    var topSpeedKmh: Double
+    var avoidHighways: Bool
+    var parkMinutes: Double
+    var jitter: Bool
+    var notify: Bool
+    var zoneKind: String
+    var exclusionRadius: Double
+    var homeName: String?
+    var homeLatitude: Double?
+    var homeLongitude: Double?
+}
+
+private struct WanderBackupFile: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { file in
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("StikDebug-wander-backup.json")
+            try file.data.write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+    }
+}
+
+/// A ~50 m grid cell, used to remember which streets were already driven.
+private func visitCellKey(_ coordinate: CLLocationCoordinate2D) -> String {
+    let size = 0.00045
+    return "\(Int((coordinate.latitude / size).rounded())),\(Int((coordinate.longitude / size).rounded()))"
+}
+
+private func markIntersections(in samples: [RoutePlaybackSample], route: MKRoute) -> [RoutePlaybackSample] {
+    guard samples.count > 2, route.steps.count > 1 else { return samples }
+    var result = samples
+    for step in route.steps.dropLast() where step.polyline.pointCount > 0 {
+        guard let boundary = step.polyline.coordinateArray.last else { continue }
+        var bestIndex = 0
+        var bestDistance = Double.greatestFiniteMagnitude
+        for (index, sample) in samples.enumerated() {
+            let distance = metersBetween(sample.coordinate, boundary)
+            if distance < bestDistance {
+                bestDistance = distance
+                bestIndex = index
+            }
+        }
+        if bestDistance <= 30, bestIndex > 0, bestIndex < samples.count - 1 {
+            result[bestIndex].isIntersection = true
+        }
+    }
+    return result
+}
+
+private struct TrailPoint: Codable, Equatable {
     var latitude: Double
     var longitude: Double
     var time: Date
@@ -193,6 +324,7 @@ private struct WanderZone: Codable, Identifiable, Equatable {
     var longitude: Double
     var radius: Double
     var polygon: [WanderPoint]?
+    var exclusions: [WanderCircle]?
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -226,6 +358,14 @@ private struct WanderTravel {
     var mapKitType: MKDirectionsTransportType { mode.mapKitType }
     var stopSpacing: ClosedRange<Double> { mode == .moto ? 700...1800 : 250...700 }
     var reach: Double { mode == .moto ? 3 : 1 }
+    /// Chance of stopping at each junction (like a traffic light).
+    var intersectionStopChance: Double {
+        switch mode {
+        case .driving: return 0.5
+        case .moto: return 0.3
+        case .walking: return 0
+        }
+    }
     /// Distance over which it speeds up after a stop and slows down before the next one.
     var rampDistance: Double {
         switch mode {
@@ -252,35 +392,67 @@ private enum WanderZoneKind: String, CaseIterable, Identifiable {
     var title: String { self == .circle ? "Circle" : "Polygon" }
 }
 
-/// The area the wander stays in: a circle, or a polygon when `polygon` has 3+ corners.
+private func metersBetween(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+    CLLocation(latitude: a.latitude, longitude: a.longitude)
+        .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+}
+
+/// A round area the wander must stay out of.
+private struct WanderCircle: Codable, Equatable {
+    var latitude: Double
+    var longitude: Double
+    var radius: Double
+
+    init(_ coordinate: CLLocationCoordinate2D, radius: Double) {
+        latitude = coordinate.latitude
+        longitude = coordinate.longitude
+        self.radius = radius
+    }
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+private enum WanderTapAction: String {
+    case pin
+    case corners
+    case noGo
+}
+
+/// The area the wander stays in: a circle, or a polygon when `polygon` has 3+ corners,
+/// minus any no-go circles.
 private struct WanderZoneShape {
     let center: CLLocationCoordinate2D
     let radius: CLLocationDistance
     let polygon: [CLLocationCoordinate2D]
+    let exclusions: [WanderCircle]
 
-    init(center: CLLocationCoordinate2D, radius: CLLocationDistance) {
+    init(center: CLLocationCoordinate2D, radius: CLLocationDistance, exclusions: [WanderCircle] = []) {
         self.center = center
         self.radius = radius
         self.polygon = []
+        self.exclusions = exclusions
     }
 
-    init(polygon: [CLLocationCoordinate2D]) {
+    init(polygon: [CLLocationCoordinate2D], exclusions: [WanderCircle] = []) {
         let count = Double(max(polygon.count, 1))
         let latitude = polygon.map { $0.latitude }.reduce(0, +) / count
         let longitude = polygon.map { $0.longitude }.reduce(0, +) / count
-        let centroid = CLLocation(latitude: latitude, longitude: longitude)
-        let farthest = polygon
-            .map { CLLocation(latitude: $0.latitude, longitude: $0.longitude).distance(from: centroid) }
-            .max() ?? 200
-        self.center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let centroid = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let farthest = polygon.map { metersBetween($0, centroid) }.max() ?? 200
+        self.center = centroid
         self.radius = max(farthest, 100)
         self.polygon = polygon
+        self.exclusions = exclusions
     }
 
     func contains(_ point: CLLocationCoordinate2D) -> Bool {
+        for blocked in exclusions where metersBetween(point, blocked.coordinate) < blocked.radius {
+            return false
+        }
         guard polygon.count >= 3 else {
-            return CLLocation(latitude: point.latitude, longitude: point.longitude)
-                .distance(from: CLLocation(latitude: center.latitude, longitude: center.longitude)) <= radius
+            return metersBetween(point, center) <= radius
         }
         var inside = false
         var j = polygon.count - 1
@@ -298,19 +470,128 @@ private struct WanderZoneShape {
     }
 
     func randomPoint() -> CLLocationCoordinate2D {
-        guard polygon.count >= 3 else { return randomCoordinate(around: center, radius: radius) }
         let latitudes = polygon.map { $0.latitude }
         let longitudes = polygon.map { $0.longitude }
-        guard let minLat = latitudes.min(), let maxLat = latitudes.max(),
-              let minLon = longitudes.min(), let maxLon = longitudes.max() else { return center }
-        for _ in 0..<60 {
-            let point = CLLocationCoordinate2D(
-                latitude: Double.random(in: minLat...maxLat),
-                longitude: Double.random(in: minLon...maxLon)
-            )
-            if contains(point) { return point }
+        let box: (CLLocationDegrees, CLLocationDegrees, CLLocationDegrees, CLLocationDegrees)? = {
+            guard polygon.count >= 3,
+                  let minLat = latitudes.min(), let maxLat = latitudes.max(),
+                  let minLon = longitudes.min(), let maxLon = longitudes.max() else { return nil }
+            return (minLat, maxLat, minLon, maxLon)
+        }()
+
+        for _ in 0..<80 {
+            let candidate: CLLocationCoordinate2D
+            if let box {
+                candidate = CLLocationCoordinate2D(
+                    latitude: Double.random(in: box.0...box.1),
+                    longitude: Double.random(in: box.2...box.3)
+                )
+            } else {
+                candidate = randomCoordinate(around: center, radius: radius)
+            }
+            if contains(candidate) { return candidate }
         }
         return center
+    }
+}
+
+private struct WanderProfile: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var transport: String
+    var topSpeedKmh: Double
+    var speedFactor: Double
+    var humanize: Bool
+    var avoidHighways: Bool
+    var travelFromHere: Bool
+    var parkMinutes: Double
+    var jitter: Bool
+}
+
+private enum WanderProfileStore {
+    static let key = "wanderProfiles"
+
+    static func load() -> [WanderProfile] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let profiles = try? JSONDecoder().decode([WanderProfile].self, from: data) else {
+            return []
+        }
+        return profiles
+    }
+
+    static func save(_ profiles: [WanderProfile]) {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+private struct TrailRecord: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var date: Date
+    var distance: Double
+    var count: Int
+}
+
+/// Finished trails, kept on the phone so they can be loaded again as a route.
+private enum TrailHistoryStore {
+    static let key = "trailHistory"
+    static let limit = 30
+
+    private static var directory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let folder = base.appendingPathComponent("StikDebugTrails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private static func fileURL(_ record: TrailRecord) -> URL {
+        directory.appendingPathComponent("\(record.id.uuidString).json")
+    }
+
+    static func loadIndex() -> [TrailRecord] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let records = try? JSONDecoder().decode([TrailRecord].self, from: data) else {
+            return []
+        }
+        return records
+    }
+
+    private static func saveIndex(_ records: [TrailRecord]) {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func save(points: [TrailPoint]) {
+        guard points.count > 1, let first = points.first else { return }
+        var distance = 0.0
+        for index in 1..<points.count {
+            distance += metersBetween(points[index - 1].coordinate, points[index].coordinate)
+        }
+        let record = TrailRecord(date: first.time, distance: distance, count: points.count)
+        guard let data = try? JSONEncoder().encode(points),
+              (try? data.write(to: fileURL(record), options: .atomic)) != nil else { return }
+
+        var records = loadIndex()
+        records.insert(record, at: 0)
+        while records.count > limit, let old = records.popLast() {
+            try? FileManager.default.removeItem(at: fileURL(old))
+        }
+        saveIndex(records)
+    }
+
+    static func load(_ record: TrailRecord) -> [TrailPoint] {
+        guard let data = try? Data(contentsOf: fileURL(record)),
+              let points = try? JSONDecoder().decode([TrailPoint].self, from: data) else {
+            return []
+        }
+        return points
+    }
+
+    static func delete(_ record: TrailRecord) {
+        try? FileManager.default.removeItem(at: fileURL(record))
+        saveIndex(loadIndex().filter { $0.id != record.id })
     }
 }
 
@@ -340,7 +621,8 @@ private func humanizedSamples(
     speedFactor: Double,
     humanize: Bool,
     stopSpacing: ClosedRange<Double> = 250...700,
-    rampDistance: Double = 40
+    rampDistance: Double = 40,
+    intersectionStopChance: Double = 0
 ) -> [RoutePlaybackSample] {
     guard samples.count > 1 else { return samples }
     guard humanize else {
@@ -378,14 +660,22 @@ private func humanizedSamples(
     let total = cumulative[samples.count - 1]
 
     var stopIndices: Set<Int> = []
-    var sinceStop = 0.0
-    var nextStop = Double.random(in: stopSpacing)
-    for index in 1..<samples.count {
-        sinceStop += cumulative[index] - cumulative[index - 1]
-        if sinceStop >= nextStop {
+    let junctions = samples.indices.filter { $0 > 0 && samples[$0].isIntersection }
+    if !junctions.isEmpty && intersectionStopChance > 0 {
+        // Real junctions from the route: stop at some of them.
+        for index in junctions where Double.random(in: 0...1) < intersectionStopChance {
             stopIndices.insert(index)
-            sinceStop = 0
-            nextStop = Double.random(in: stopSpacing)
+        }
+    } else {
+        var sinceStop = 0.0
+        var nextStop = Double.random(in: stopSpacing)
+        for index in 1..<samples.count {
+            sinceStop += cumulative[index] - cumulative[index - 1]
+            if sinceStop >= nextStop {
+                stopIndices.insert(index)
+                sinceStop = 0
+                nextStop = Double.random(in: stopSpacing)
+            }
         }
     }
     let stopPositions = stopIndices.map { cumulative[$0 - 1] }.sorted()
@@ -1174,6 +1464,15 @@ struct LocationSimulationView: View {
     @AppStorage("wander.topSpeedKmh") private var wanderTopSpeedKmh: Double = 80
     @AppStorage("wander.avoidHighways") private var wanderAvoidHighways = false
     @AppStorage("wander.parkMinutes") private var wanderParkMinutes: Double = 0
+    @AppStorage("wander.jitter") private var wanderJitter = true
+    @AppStorage("wander.notify") private var wanderNotify = true
+    @AppStorage("wander.hasHome") private var wanderHasHome = false
+    @AppStorage("wander.homeName") private var wanderHomeName = ""
+    @AppStorage("wander.homeLat") private var wanderHomeLat: Double = 0
+    @AppStorage("wander.homeLon") private var wanderHomeLon: Double = 0
+    @AppStorage("wander.preferNew") private var wanderPreferNew = true
+    @AppStorage("wander.visitPlaces") private var wanderVisitPlaces = false
+    @AppStorage("wander.exclusionRadius") private var exclusionRadius: Double = 150
     @AppStorage("wander.zoneKind") private var wanderZoneKind: WanderZoneKind = .circle
     @State private var wanderPolygon: [CLLocationCoordinate2D] = []
     @State private var wanderActivePolygon: [CLLocationCoordinate2D] = []
@@ -1183,6 +1482,22 @@ struct LocationSimulationView: View {
     @State private var wanderStarting = false
     @State private var wanderStatusText: String?
     @State private var routeTrail: [TrailPoint] = []
+    @State private var wanderExclusions: [WanderCircle] = []
+    @State private var wanderTapAction: WanderTapAction = .pin
+    @State private var wanderProfiles: [WanderProfile] = WanderProfileStore.load()
+    @State private var trailHistory: [TrailRecord] = TrailHistoryStore.loadIndex()
+    @State private var showWanderSheet = false
+    @State private var showTrailHistory = false
+    @State private var showSaveProfile = false
+    @State private var newProfileName = ""
+    @State private var sendRetryText: String?
+    @State private var showBackupImporter = false
+    @State private var runPaused = false
+    @State private var tripStart: Date?
+    @State private var tripDistance: Double = 0
+    @State private var visitedCells: [String: Int] = [:]
+    @State private var showBackupMessage = false
+    @State private var backupMessage = ""
     @State private var wanderZones: [WanderZone] = WanderZoneStore.load()
     @State private var showSaveZone = false
     @State private var newZoneName = ""
@@ -1361,6 +1676,13 @@ struct LocationSimulationView: View {
                             }
                         }
                     }
+                    if wanderMode || wanderZoneCenter != nil {
+                        ForEach(Array(wanderExclusions.enumerated()), id: \.offset) { item in
+                            MapCircle(center: item.element.coordinate, radius: item.element.radius)
+                                .foregroundStyle(.red.opacity(0.18))
+                                .stroke(.red, lineWidth: 2)
+                        }
+                    }
                     if hasRouteContext {
                         if let routePolyline {
                             MapPolyline(routePolyline)
@@ -1517,12 +1839,11 @@ struct LocationSimulationView: View {
         } message: {
             Text("Enter a name for this location.")
         }
-        .alert("Save Zone", isPresented: $showSaveZone) {
-            TextField("Name", text: $newZoneName)
-            Button("Save") { saveWanderZone() }
-            Button("Cancel", role: .cancel) { newZoneName = "" }
-        } message: {
-            Text("Saves the pin and the radius as a wander zone.")
+        .sheet(isPresented: $showWanderSheet) {
+            wanderSheet
+        }
+        .sheet(isPresented: $showTrailHistory) {
+            trailHistorySheet
         }
         .sheet(isPresented: $showBookmarks) {
             BookmarksView(bookmarks: $bookmarks) { bookmark in
@@ -1778,127 +2099,17 @@ struct LocationSimulationView: View {
                 .disabled(isRouteRunning)
             }
 
-            Toggle("Wander in zone", isOn: $wanderMode)
+            HStack(spacing: 12) {
+                Button {
+                    showWanderSheet = true
+                } label: {
+                    Label("Wander…", systemImage: "scope")
+                }
+                .buttonStyle(.bordered)
                 .disabled(isRouteRunning)
 
-            if wanderMode {
-                VStack(spacing: 6) {
-                    Picker("Zone", selection: $wanderZoneKind) {
-                        ForEach(WanderZoneKind.allCases) { kind in
-                            Text(kind.title).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Picker("Mode", selection: $wanderTransport) {
-                        ForEach(WanderTransport.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    if wanderTransport == .moto {
-                        HStack {
-                            Text("Top speed")
-                            Spacer()
-                            Text("\(Int(wanderTopSpeedKmh)) km/h")
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                        Slider(value: $wanderTopSpeedKmh, in: 30...120, step: 5)
-                    }
-
-                    if wanderTransport != .walking {
-                        Toggle("Avoid highways & tolls", isOn: $wanderAvoidHighways)
-                    }
-
-                    if wanderZoneKind == .circle {
-                        HStack {
-                            Text("Zone radius")
-                            Spacer()
-                            Text("\(Int(wanderRadius)) m")
-                        }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                        Slider(value: $wanderRadius, in: 200...5000, step: 100)
-                    } else {
-                        Text("Tap the map to add corners (\(wanderPolygon.count))")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 12) {
-                            Button("Undo") { _ = wanderPolygon.popLast() }
-                                .buttonStyle(.bordered)
-                                .disabled(wanderPolygon.isEmpty)
-                            Button("Clear") { wanderPolygon = [] }
-                                .buttonStyle(.bordered)
-                                .disabled(wanderPolygon.isEmpty)
-                        }
-                    }
-
-                    HStack {
-                        Text("Speed")
-                        Spacer()
-                        Text("\(Int(wanderSpeedFactor * 100))%")
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                    Slider(value: $wanderSpeedFactor, in: 0.5...1.5, step: 0.1)
-
-                    Toggle("Natural pauses", isOn: $wanderHumanize)
-
-                    Toggle("Travel from my location", isOn: $wanderTravelFromHere)
-
-                    HStack {
-                        Text("Stay at Go places")
-                        Spacer()
-                        Text(wanderParkMinutes == 0 ? "until I resume" : "\(Int(wanderParkMinutes)) min")
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-
-                    Slider(value: $wanderParkMinutes, in: 0...60, step: 5)
-
-                    HStack(spacing: 12) {
-                        Button("Save zone") {
-                            newZoneName = ""
-                            showSaveZone = true
-                        }
-                        .buttonStyle(.bordered)
-
-                        if !wanderZones.isEmpty {
-                            Menu("Saved zones") {
-                                ForEach(wanderZones) { zone in
-                                    Button("\(zone.name) · \(Int(zone.radius)) m") {
-                                        applyWanderZone(zone)
-                                    }
-                                }
-                                Divider()
-                                Menu("Delete") {
-                                    ForEach(wanderZones) { zone in
-                                        Button(zone.name, role: .destructive) {
-                                            deleteWanderZone(zone)
-                                        }
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-
-                    Button("Start Wander", action: startWander)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            !pairingExists || isBusy || isRouteRunning || wanderStarting ||
-                            (wanderZoneKind == .polygon && wanderPolygon.count < 3)
-                        )
-                }
+                trailMenu
             }
-
-            trailControls
         } else {
             Text("Tap map to drop pin")
                 .font(.subheadline)
@@ -1906,24 +2117,66 @@ struct LocationSimulationView: View {
         }
     }
 
-    private var routeControls: some View {
-        VStack(spacing: 10) {
-            Text(routeStatusText)
+    @ViewBuilder
+    private var wanderRunningControls: some View {
+        Text(runPaused ? "Paused" : (wanderStatusText ?? (wanderParked ? "Parked" : "Wandering…")))
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+
+        HStack(spacing: 8) {
+            Image(systemName: "speedometer")
+                .foregroundStyle(.secondary)
+            Slider(value: $wanderSpeedFactor, in: 0.5...1.5, step: 0.1)
+            Text("\(Int(wanderSpeedFactor * 100))%")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+
+        if !wanderGoPoints.isEmpty {
+            HStack(spacing: 12) {
+                Button(wanderGoPoints.count == 1 ? "Go here" : "Go to \(wanderGoPoints.count) places") {
+                    wanderGoRequested = wanderGoPoints
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+
+                Button("Clear") { wanderGoPoints = [] }
+                    .buttonStyle(.bordered)
+            }
+        } else {
+            Text("Tap the map or a bookmark to add places to drive to")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
 
-            if isLoadingRoute || isPrefetchingRouteSpeeds {
-                ProgressView()
-                    .controlSize(.small)
-            } else if let routeSummaryText {
-                Text(routeSummaryText)
-                    .font(.footnote.monospaced())
+        if wanderParked {
+            Button("Resume wandering") { wanderResumeRequested = true }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var routeControls: some View {
+        VStack(spacing: 10) {
+            liveStats
+
+            if wanderZoneCenter != nil {
+                wanderRunningControls
+            } else {
+                Text(routeStatusText)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
-            }
 
-            routeAttributionLink
+                if isLoadingRoute || isPrefetchingRouteSpeeds {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let routeSummaryText {
+                    Text(routeSummaryText)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                }
 
-            if wanderZoneCenter == nil {
+                routeAttributionLink
+
                 Picker("Repeat", selection: $routeLoopMode) {
                     ForEach(RouteLoopMode.allCases) { mode in
                         Text(mode.title).tag(mode)
@@ -1932,41 +2185,11 @@ struct LocationSimulationView: View {
                 .pickerStyle(.segmented)
             }
 
-            if wanderZoneCenter != nil {
-                if let wanderStatusText {
-                    Text(wanderStatusText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                if !wanderGoPoints.isEmpty {
-                    HStack(spacing: 12) {
-                        Button(wanderGoPoints.count == 1 ? "Go here" : "Go to \(wanderGoPoints.count) places") {
-                            wanderGoRequested = wanderGoPoints
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-
-                        Button("Clear") { wanderGoPoints = [] }
-                            .buttonStyle(.bordered)
-                    }
-                } else if wanderParked {
-                    Text("Parked. Tap the map to pick other places.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Tap the map to pick places to drive to")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                if wanderParked {
-                    Button("Resume wandering") { wanderResumeRequested = true }
-                        .buttonStyle(.borderedProminent)
-                }
+            if let sendRetryText {
+                Text(sendRetryText)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
             }
-
-            trailControls
 
             HStack(spacing: 12) {
                 Button("Stop", action: clear)
@@ -1974,20 +2197,40 @@ struct LocationSimulationView: View {
                     .tint(.red)
                     .disabled(!pairingExists || isBusy || !hasActiveSimulation)
 
-                Button("Play Route", action: simulateRoute)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        !pairingExists ||
-                        isBusy ||
-                        isLoadingRoute ||
-                        isPrefetchingRouteSpeeds ||
-                        routePlan == nil ||
-                        routePlaybackSamples.isEmpty
-                    )
+                Button {
+                    runPaused.toggle()
+                } label: {
+                    Image(systemName: runPaused ? "play.fill" : "pause.fill")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!isRouteRunning || routePlaybackTask == nil)
 
-                Button("Reset", action: resetRouteSelection)
+                if wanderZoneCenter == nil {
+                    Button("Play Route", action: simulateRoute)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(
+                            !pairingExists ||
+                            isBusy ||
+                            isLoadingRoute ||
+                            isPrefetchingRouteSpeeds ||
+                            routePlan == nil ||
+                            routePlaybackSamples.isEmpty
+                        )
+
+                    Button("Reset", action: resetRouteSelection)
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy || isRouteRunning)
+                } else if wanderHasHome {
+                    Button {
+                        goHome()
+                    } label: {
+                        Label("Home", systemImage: "house.fill")
+                    }
                     .buttonStyle(.bordered)
-                    .disabled(isBusy || isRouteRunning)
+                }
+
+                trailMenu
+                    .labelStyle(.iconOnly)
             }
         }
     }
@@ -2062,6 +2305,10 @@ struct LocationSimulationView: View {
 
     private func clear() {
         guard pairingExists, !isBusy else { return }
+        showTripSummaryIfNeeded()
+        runPaused = false
+        sendRetryText = nil
+        wanderStatusText = nil
         routeLoadTask?.cancel()
         routeLoadTask = nil
         routeSpeedPrefetchTask?.cancel()
@@ -2125,10 +2372,21 @@ struct LocationSimulationView: View {
             if wanderGoPoints.count < 8 { wanderGoPoints.append(coordinate) }
             return
         }
-        if wanderMode && wanderZoneKind == .polygon && !isRouteRunning {
-            if wanderPolygon.count < 40 { wanderPolygon.append(coordinate) }
-            if self.coordinate == nil { self.coordinate = coordinate }
-            return
+        if wanderMode && !isRouteRunning {
+            switch wanderTapAction {
+            case .pin:
+                break
+            case .corners:
+                wanderZoneKind = .polygon
+                if wanderPolygon.count < 40 { wanderPolygon.append(coordinate) }
+                if self.coordinate == nil { self.coordinate = coordinate }
+                return
+            case .noGo:
+                if wanderExclusions.count < 10 {
+                    wanderExclusions.append(WanderCircle(coordinate, radius: exclusionRadius))
+                }
+                return
+            }
         }
         guard !isRouteRunning else { return }
         if hasRouteContext {
@@ -2250,7 +2508,11 @@ struct LocationSimulationView: View {
     private func startRoutePlayback(routeID: UUID) {
         let original = routePlaybackSamples
         guard !original.isEmpty else { return }
+        archiveTrail()
         routeTrail = []
+        tripStart = Date()
+        tripDistance = 0
+        runPaused = false
         if let firstSample = original.first { recordTrail(firstSample.coordinate) }
         routePlaybackTask = Task {
             var lastSuccessfulCoordinate: CLLocationCoordinate2D? = original.first?.coordinate
@@ -2297,6 +2559,8 @@ struct LocationSimulationView: View {
             await MainActor.run {
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
                 routePlaybackTask = nil
+                showTripSummaryIfNeeded()
+                notifyIfEnabled("Route finished", "The simulated route reached its end.")
                 // The route has ended; while it stays set, isRouteRunning keeps
                 // map taps, search, bookmarks and Reset disabled.
                 LocationSimulationSession.shared.clearRoute()
@@ -2314,10 +2578,31 @@ struct LocationSimulationView: View {
         _ samples: [RoutePlaybackSample],
         routeID: UUID,
         lastSuccessfulCoordinate: inout CLLocationCoordinate2D?,
-        stopWhen: (() -> Bool)? = nil
+        stopWhen: (() -> Bool)? = nil,
+        liveSpeed: Bool = false
     ) async -> Bool {
+        let driftEnabled = await MainActor.run { wanderJitter }
+        var lateral = 0.0
+
         for sample in samples {
-            var remaining = sample.delayFromPrevious
+            // Paused by the user: hold the position until continued.
+            var pausedTicks = 0
+            while await MainActor.run(body: { runPaused }) {
+                guard !Task.isCancelled,
+                      LocationSimulationSession.shared.isCurrentRoute(routeID) else {
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+                pausedTicks += 1
+                if pausedTicks % 16 == 0, let here = lastSuccessfulCoordinate {
+                    _ = await sendLocationUpdate(for: here)
+                }
+            }
+
+            // The speed slider can be moved while wandering.
+            var speedNow = 1.0
+            if liveSpeed { speedNow = await MainActor.run { wanderSpeedFactor } }
+            var remaining = sample.delayFromPrevious / max(speedNow, 0.1)
             // Long stops are split so the position keeps being re-sent meanwhile.
             while remaining > 2.5 {
                 try? await Task.sleep(for: .seconds(2.5))
@@ -2338,7 +2623,35 @@ struct LocationSimulationView: View {
             }
             if let stopWhen, stopWhen() { return true }
 
-            let code = await sendLocationUpdate(for: sample.coordinate)
+            // Small sideways drift (a few meters) so the trail is not a perfect line.
+            var outgoing = sample.coordinate
+            if driftEnabled, let previous = lastSuccessfulCoordinate {
+                lateral = min(4, max(-4, lateral + Double.random(in: -1.2...1.2)))
+                let heading = bearingDegrees(from: previous, to: sample.coordinate)
+                outgoing = offsetCoordinate(
+                    from: sample.coordinate,
+                    distance: abs(lateral),
+                    bearing: heading + (lateral >= 0 ? 90 : -90)
+                )
+            }
+
+            var code = await sendLocationUpdate(for: outgoing)
+            var attempt = 0
+            while code != 0, attempt < 4 {
+                attempt += 1
+                let attemptNumber = attempt
+                await MainActor.run { sendRetryText = "Connection lost, retrying (\(attemptNumber)/4)…" }
+                try? await Task.sleep(for: .seconds(Double(attempt)))
+                guard !Task.isCancelled,
+                      LocationSimulationSession.shared.isCurrentRoute(routeID) else {
+                    await MainActor.run { sendRetryText = nil }
+                    return false
+                }
+                code = await sendLocationUpdate(for: outgoing)
+            }
+            if attempt > 0 {
+                await MainActor.run { sendRetryText = nil }
+            }
             guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return false }
             guard code == 0 else {
                 let fallback = lastSuccessfulCoordinate
@@ -2355,6 +2668,7 @@ struct LocationSimulationView: View {
                     if let fallback {
                         startResendLoop(with: fallback)
                     }
+                    notifyIfEnabled("Simulation stopped", "Lost connection to the device.")
                     alertTitle = "Route Simulation Failed"
                     alertMessage = "Could not continue route simulation (error \(code))."
                     connectionErrorMessage = "Code \(code): Could not continue route simulation."
@@ -2368,7 +2682,7 @@ struct LocationSimulationView: View {
             await MainActor.run {
                 routePlaybackCoordinate = sample.coordinate
                 LocationSimulationSession.shared.updateCoordinate(sample.coordinate)
-                recordTrail(sample.coordinate)
+                recordTrail(outgoing)
             }
         }
         return true
@@ -2376,31 +2690,574 @@ struct LocationSimulationView: View {
 
     private func recordTrail(_ coordinate: CLLocationCoordinate2D) {
         if let last = routeTrail.last {
-            let moved = CLLocation(latitude: last.latitude, longitude: last.longitude)
-                .distance(from: CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude))
+            let moved = metersBetween(last.coordinate, coordinate)
             guard moved >= 8 else { return }
+            tripDistance += moved
         }
         routeTrail.append(
             TrailPoint(latitude: coordinate.latitude, longitude: coordinate.longitude, time: Date())
         )
         if routeTrail.count > 20_000 { routeTrail.removeFirst(5_000) }
+        visitedCells[visitCellKey(coordinate), default: 0] += 1
     }
 
     @ViewBuilder
-    private var trailControls: some View {
-        if routeTrail.count > 1 {
-            HStack(spacing: 12) {
+    private var liveStats: some View {
+        if isRouteRunning, let start = tripStart {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(liveStatsText(start: start, now: context.date))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func liveStatsText(start: Date, now: Date) -> String {
+        var speed = 0.0
+        if !runPaused, routeTrail.count > 1 {
+            let last = routeTrail[routeTrail.count - 1]
+            let previous = routeTrail[routeTrail.count - 2]
+            let gap = last.time.timeIntervalSince(previous.time)
+            if now.timeIntervalSince(last.time) < 8, gap > 0 {
+                speed = metersBetween(previous.coordinate, last.coordinate) / gap * 3.6
+            }
+        }
+        let elapsed = Int(max(0, now.timeIntervalSince(start)))
+        let clock = elapsed >= 3600
+            ? String(format: "%d:%02d:%02d", elapsed / 3600, (elapsed % 3600) / 60, elapsed % 60)
+            : String(format: "%d:%02d", elapsed / 60, elapsed % 60)
+        return String(format: "%.0f km/h · %.1f km · ", speed, tripDistance / 1000) + clock
+    }
+
+    /// Average number of times the route's streets were already driven (lower = newer).
+    private func visitScore(of points: [CLLocationCoordinate2D]) -> Double {
+        guard !points.isEmpty else { return 0 }
+        let total = points.reduce(0) { $0 + (visitedCells[visitCellKey($1)] ?? 0) }
+        return Double(total) / Double(points.count)
+    }
+
+    /// Shops, gas stations and the like inside the zone, to use as destinations.
+    private func fetchPlaces(in zone: WanderZoneShape) async -> [CLLocationCoordinate2D] {
+        let request = MKLocalPointsOfInterestRequest(
+            center: zone.center,
+            radius: min(max(zone.radius, 300), 8000)
+        )
+        request.pointOfInterestFilter = MKPointOfInterestFilter(
+            including: [.gasStation, .restaurant, .cafe, .store, .foodMarket, .bank, .pharmacy]
+        )
+        guard let response = try? await MKLocalSearch(request: request).start() else { return [] }
+        return response.mapItems
+            .map { $0.placemark.coordinate }
+            .filter { zone.contains($0) }
+    }
+
+    private func notifyIfEnabled(_ title: String, _ body: String) {
+        guard wanderNotify else { return }
+        WanderNotifier.notify(title, body)
+    }
+
+    private func showTripSummaryIfNeeded() {
+        guard wanderZoneCenter != nil || isRouteRunning,
+              let summary = TripSummary(points: routeTrail) else { return }
+        alertTitle = "Trip summary"
+        alertMessage = summary.text
+        showAlert = true
+    }
+
+    private func setWanderHome(name: String, coordinate: CLLocationCoordinate2D) {
+        wanderHomeName = name
+        wanderHomeLat = coordinate.latitude
+        wanderHomeLon = coordinate.longitude
+        wanderHasHome = true
+    }
+
+    private func goHome() {
+        guard wanderHasHome, wanderZoneCenter != nil else { return }
+        wanderGoPoints = []
+        wanderGoRequested = [CLLocationCoordinate2D(latitude: wanderHomeLat, longitude: wanderHomeLon)]
+    }
+
+    private func makeBackupData() -> Data {
+        let backup = WanderBackup(
+            zones: wanderZones,
+            profiles: wanderProfiles,
+            radius: wanderRadius,
+            speedFactor: wanderSpeedFactor,
+            humanize: wanderHumanize,
+            travelFromHere: wanderTravelFromHere,
+            transport: wanderTransport.rawValue,
+            topSpeedKmh: wanderTopSpeedKmh,
+            avoidHighways: wanderAvoidHighways,
+            parkMinutes: wanderParkMinutes,
+            jitter: wanderJitter,
+            notify: wanderNotify,
+            zoneKind: wanderZoneKind.rawValue,
+            exclusionRadius: exclusionRadius,
+            homeName: wanderHasHome ? wanderHomeName : nil,
+            homeLatitude: wanderHasHome ? wanderHomeLat : nil,
+            homeLongitude: wanderHasHome ? wanderHomeLon : nil
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return (try? encoder.encode(backup)) ?? Data()
+    }
+
+    private func importBackup(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            backupMessage = error.localizedDescription
+            showBackupMessage = true
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let backup = try JSONDecoder().decode(WanderBackup.self, from: data)
+                applyBackup(backup)
+            } catch {
+                backupMessage = "That file is not a valid settings backup."
+                showBackupMessage = true
+            }
+        }
+    }
+
+    private func applyBackup(_ backup: WanderBackup) {
+        let knownZones = Set(wanderZones.map { $0.id })
+        let newZones = backup.zones.filter { !knownZones.contains($0.id) }
+        wanderZones.append(contentsOf: newZones)
+        WanderZoneStore.save(wanderZones)
+
+        let knownProfiles = Set(wanderProfiles.map { $0.id })
+        let newProfiles = backup.profiles.filter { !knownProfiles.contains($0.id) }
+        wanderProfiles.append(contentsOf: newProfiles)
+        WanderProfileStore.save(wanderProfiles)
+
+        wanderRadius = min(max(backup.radius, 200), 5000)
+        wanderSpeedFactor = backup.speedFactor
+        wanderHumanize = backup.humanize
+        wanderTravelFromHere = backup.travelFromHere
+        wanderTransport = WanderTransport(rawValue: backup.transport) ?? .driving
+        wanderTopSpeedKmh = backup.topSpeedKmh
+        wanderAvoidHighways = backup.avoidHighways
+        wanderParkMinutes = backup.parkMinutes
+        wanderJitter = backup.jitter
+        wanderNotify = backup.notify
+        wanderZoneKind = WanderZoneKind(rawValue: backup.zoneKind) ?? .circle
+        exclusionRadius = backup.exclusionRadius
+        if let name = backup.homeName, let lat = backup.homeLatitude, let lon = backup.homeLongitude {
+            setWanderHome(name: name, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon))
+        }
+
+        backupMessage = "Imported \(newZones.count) zones and \(newProfiles.count) profiles, and restored your settings."
+        showBackupMessage = true
+    }
+
+    private func archiveTrail() {
+        guard routeTrail.count >= 20 else { return }
+        TrailHistoryStore.save(points: routeTrail)
+        trailHistory = TrailHistoryStore.loadIndex()
+    }
+
+    private func clearTrail() {
+        archiveTrail()
+        routeTrail = []
+        tripStart = nil
+        tripDistance = 0
+        visitedCells = [:]
+    }
+
+    private func replayTrail(_ record: TrailRecord) {
+        let points = TrailHistoryStore.load(record)
+        showTrailHistory = false
+        guard points.count > 1 else {
+            showImportError(CoordinateImportError.noCoordinates)
+            return
+        }
+        // Loads it like an imported route: press Play Route to ride it again.
+        applyImportedCoordinates(points.map { $0.coordinate }, sourceName: "Trail")
+    }
+
+    private var trailMenu: some View {
+        Menu {
+            if routeTrail.count > 1 {
                 ShareLink(
                     item: GPXExport(points: routeTrail),
                     preview: SharePreview("StikDebug-trail.gpx")
                 ) {
                     Label("Export GPX", systemImage: "square.and.arrow.up")
                 }
-                .buttonStyle(.bordered)
-
-                Button("Clear trail", role: .destructive) { routeTrail = [] }
-                    .buttonStyle(.bordered)
+                Button("Clear trail", systemImage: "trash", role: .destructive) { clearTrail() }
             }
+            Button("Trail history", systemImage: "clock.arrow.circlepath") {
+                trailHistory = TrailHistoryStore.loadIndex()
+                showTrailHistory = true
+            }
+        } label: {
+            Label("Trail", systemImage: "scribble.variable")
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var trailHistorySheet: some View {
+        NavigationStack {
+            List {
+                if trailHistory.isEmpty {
+                    Text("No saved trails yet. A trail is saved when you start a new run or clear it.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Section(footer: Text("Tap a trail to load it as a route, then press Play Route.")) {
+                        ForEach(trailHistory) { record in
+                            Button {
+                                replayTrail(record)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.date.formatted(date: .abbreviated, time: .shortened))
+                                    Text(String(format: "%.1f km · %d points", record.distance / 1000, record.count))
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            for index in offsets { TrailHistoryStore.delete(trailHistory[index]) }
+                            trailHistory = TrailHistoryStore.loadIndex()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Trail history")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { showTrailHistory = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: Wander settings sheet
+
+    private func addProfileName() -> String {
+        let trimmed = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Profile \(wanderProfiles.count + 1)" : trimmed
+    }
+
+    private func saveWanderProfile() {
+        wanderProfiles.append(
+            WanderProfile(
+                name: addProfileName(),
+                transport: wanderTransport.rawValue,
+                topSpeedKmh: wanderTopSpeedKmh,
+                speedFactor: wanderSpeedFactor,
+                humanize: wanderHumanize,
+                avoidHighways: wanderAvoidHighways,
+                travelFromHere: wanderTravelFromHere,
+                parkMinutes: wanderParkMinutes,
+                jitter: wanderJitter
+            )
+        )
+        WanderProfileStore.save(wanderProfiles)
+        newProfileName = ""
+    }
+
+    private func applyWanderProfile(_ profile: WanderProfile) {
+        wanderTransport = WanderTransport(rawValue: profile.transport) ?? .driving
+        wanderTopSpeedKmh = profile.topSpeedKmh
+        wanderSpeedFactor = profile.speedFactor
+        wanderHumanize = profile.humanize
+        wanderAvoidHighways = profile.avoidHighways
+        wanderTravelFromHere = profile.travelFromHere
+        wanderParkMinutes = profile.parkMinutes
+        wanderJitter = profile.jitter
+    }
+
+    private func deleteWanderProfile(_ profile: WanderProfile) {
+        wanderProfiles.removeAll { $0.id == profile.id }
+        WanderProfileStore.save(wanderProfiles)
+    }
+
+    private var wanderSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Zone") {
+                    Picker("Shape", selection: $wanderZoneKind) {
+                        ForEach(WanderZoneKind.allCases) { kind in
+                            Text(kind.title).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if wanderZoneKind == .circle {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Radius")
+                                Spacer()
+                                Text("\(Int(wanderRadius)) m").foregroundStyle(.secondary)
+                            }
+                            Slider(value: $wanderRadius, in: 200...5000, step: 100)
+                        }
+                    } else {
+                        HStack {
+                            Text("Corners: \(wanderPolygon.count)")
+                            Spacer()
+                            Button("Undo") { _ = wanderPolygon.popLast() }
+                                .buttonStyle(.borderless)
+                                .disabled(wanderPolygon.isEmpty)
+                            Button("Clear") { wanderPolygon = [] }
+                                .buttonStyle(.borderless)
+                                .disabled(wanderPolygon.isEmpty)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Tap the map to…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Picker("Tap the map to", selection: $wanderTapAction) {
+                            Text("Move pin").tag(WanderTapAction.pin)
+                            Text("Add corner").tag(WanderTapAction.corners)
+                            Text("Add no-go").tag(WanderTapAction.noGo)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    if coordinate == nil {
+                        Text("Tap the map to place the zone center.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Button("Save zone") {
+                            newZoneName = ""
+                            showSaveZone = true
+                        }
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        if !wanderZones.isEmpty {
+                            Menu("Saved zones") {
+                                ForEach(wanderZones) { zone in
+                                    Button("\(zone.name) · \(Int(zone.radius)) m") {
+                                        applyWanderZone(zone)
+                                    }
+                                }
+                                Divider()
+                                Menu("Delete") {
+                                    ForEach(wanderZones) { zone in
+                                        Button(zone.name, role: .destructive) {
+                                            deleteWanderZone(zone)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("No-go areas") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("New no-go radius")
+                            Spacer()
+                            Text("\(Int(exclusionRadius)) m").foregroundStyle(.secondary)
+                        }
+                        Slider(value: $exclusionRadius, in: 50...500, step: 25)
+                    }
+
+                    ForEach(Array(wanderExclusions.enumerated()), id: \.offset) { item in
+                        Text("No-go \(item.offset + 1) · \(Int(item.element.radius)) m")
+                    }
+                    .onDelete { wanderExclusions.remove(atOffsets: $0) }
+
+                    if wanderExclusions.isEmpty {
+                        Text("Choose “Add no-go” above and tap the map to block an area.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Travel") {
+                    Picker("Mode", selection: $wanderTransport) {
+                        ForEach(WanderTransport.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if wanderTransport == .moto {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Top speed")
+                                Spacer()
+                                Text("\(Int(wanderTopSpeedKmh)) km/h").foregroundStyle(.secondary)
+                            }
+                            Slider(value: $wanderTopSpeedKmh, in: 30...120, step: 5)
+                        }
+                    }
+
+                    if wanderTransport != .walking {
+                        Toggle("Avoid highways & tolls", isOn: $wanderAvoidHighways)
+                    }
+
+                    Toggle("Travel from my location", isOn: $wanderTravelFromHere)
+                }
+
+                Section("Behavior") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Speed")
+                            Spacer()
+                            Text("\(Int(wanderSpeedFactor * 100))%").foregroundStyle(.secondary)
+                        }
+                        Slider(value: $wanderSpeedFactor, in: 0.5...1.5, step: 0.1)
+                    }
+
+                    Toggle("Natural pauses", isOn: $wanderHumanize)
+                    Toggle("GPS drift", isOn: $wanderJitter)
+                    Toggle("Notifications", isOn: $wanderNotify)
+                    Toggle("Prefer new streets", isOn: $wanderPreferNew)
+                    Toggle("Visit real places (gas, shops…)", isOn: $wanderVisitPlaces)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Stay at Go places")
+                            Spacer()
+                            Text(wanderParkMinutes == 0 ? "until I resume" : "\(Int(wanderParkMinutes)) min")
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $wanderParkMinutes, in: 0...60, step: 5)
+                    }
+                }
+
+                Section("Profiles") {
+                    HStack {
+                        Button("Save current…") {
+                            newProfileName = ""
+                            showSaveProfile = true
+                        }
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        if !wanderProfiles.isEmpty {
+                            Menu("Load") {
+                                ForEach(wanderProfiles) { profile in
+                                    Button(profile.name) { applyWanderProfile(profile) }
+                                }
+                                Divider()
+                                Menu("Delete") {
+                                    ForEach(wanderProfiles) { profile in
+                                        Button(profile.name, role: .destructive) {
+                                            deleteWanderProfile(profile)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Home") {
+                    if wanderHasHome {
+                        HStack {
+                            Label(wanderHomeName.isEmpty ? "Home" : wanderHomeName, systemImage: "house.fill")
+                            Spacer()
+                            Button("Remove") { wanderHasHome = false }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+
+                    if !bookmarks.isEmpty {
+                        Menu("Choose from bookmarks") {
+                            ForEach(bookmarks) { bookmark in
+                                Button(bookmark.name) {
+                                    setWanderHome(name: bookmark.name, coordinate: bookmark.coordinate)
+                                }
+                            }
+                        }
+                    }
+
+                    Button("Use the pin as home") {
+                        if let pin = coordinate { setWanderHome(name: "Home", coordinate: pin) }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(coordinate == nil)
+                }
+
+                Section("Backup") {
+                    ShareLink(
+                        item: WanderBackupFile(data: makeBackupData()),
+                        preview: SharePreview("StikDebug-wander-backup.json")
+                    ) {
+                        Label("Export settings", systemImage: "square.and.arrow.up")
+                    }
+
+                    Button("Import settings…", systemImage: "square.and.arrow.down") {
+                        showBackupImporter = true
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .navigationTitle("Wander")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { showWanderSheet = false }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    showWanderSheet = false
+                    startWander()
+                } label: {
+                    Text("Start Wander").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding()
+                .background(.bar)
+                .disabled(
+                    !pairingExists || isBusy || isRouteRunning || wanderStarting ||
+                    coordinate == nil || (wanderZoneKind == .polygon && wanderPolygon.count < 3)
+                )
+            }
+            .alert("Save Zone", isPresented: $showSaveZone) {
+                TextField("Name", text: $newZoneName)
+                Button("Save") { saveWanderZone() }
+                Button("Cancel", role: .cancel) { newZoneName = "" }
+            } message: {
+                Text("Saves the zone with its no-go areas.")
+            }
+            .alert("Save Profile", isPresented: $showSaveProfile) {
+                TextField("Name", text: $newProfileName)
+                Button("Save") { saveWanderProfile() }
+                Button("Cancel", role: .cancel) { newProfileName = "" }
+            } message: {
+                Text("Saves the travel and behavior settings.")
+            }
+            .onChange(of: wanderZoneKind) { _, newValue in
+                wanderTapAction = newValue == .polygon ? .corners : .pin
+            }
+            .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json]) { result in
+                importBackup(result)
+            }
+            .alert("Settings backup", isPresented: $showBackupMessage) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(backupMessage)
+            }
+        }
+        .presentationDetents([.height(320), .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .height(320)))
+        .onAppear { wanderMode = true }
+        .onDisappear {
+            wanderMode = false
+            wanderTapAction = .pin
         }
     }
 
@@ -2426,7 +3283,8 @@ struct LocationSimulationView: View {
                 latitude: shape.center.latitude,
                 longitude: shape.center.longitude,
                 radius: shape.radius,
-                polygon: wanderPolygon.map { WanderPoint($0) }
+                polygon: wanderPolygon.map { WanderPoint($0) },
+                exclusions: wanderExclusions.isEmpty ? nil : wanderExclusions
             )
         } else {
             zone = WanderZone(
@@ -2434,7 +3292,8 @@ struct LocationSimulationView: View {
                 latitude: pin.latitude,
                 longitude: pin.longitude,
                 radius: wanderRadius,
-                polygon: nil
+                polygon: nil,
+                exclusions: wanderExclusions.isEmpty ? nil : wanderExclusions
             )
         }
         wanderZones.append(zone)
@@ -2451,6 +3310,7 @@ struct LocationSimulationView: View {
         } else {
             wanderZoneKind = .circle
         }
+        wanderExclusions = zone.exclusions ?? []
         wanderMode = true
         position = .region(
             MKCoordinateRegion(
@@ -2472,8 +3332,8 @@ struct LocationSimulationView: View {
         guard !usePolygon || wanderPolygon.count >= 3 else { return }
 
         let zone = usePolygon
-            ? WanderZoneShape(polygon: wanderPolygon)
-            : WanderZoneShape(center: pin, radius: wanderRadius)
+            ? WanderZoneShape(polygon: wanderPolygon, exclusions: wanderExclusions)
+            : WanderZoneShape(center: pin, radius: wanderRadius, exclusions: wanderExclusions)
         let start = usePolygon ? zone.randomPoint() : pin
         let travelFromHere = wanderTravelFromHere
         let speedFactor = wanderSpeedFactor
@@ -2560,7 +3420,11 @@ struct LocationSimulationView: View {
             let routeID = LocationSimulationSession.shared.startRoute(at: first, coordinates: [first])
             simulatedCoordinate = nil
             routePlaybackCoordinate = first
+            archiveTrail()
             routeTrail = []
+            tripStart = Date()
+            tripDistance = 0
+            runPaused = false
             recordTrail(first)
             wanderGoPoints = []
             wanderZoneCenter = zone.center
@@ -2607,12 +3471,13 @@ struct LocationSimulationView: View {
             // First travel from where the phone is to the zone, then start wandering.
             if let target = approachTo {
                 if let approach = await goLeg(from: start, to: target, transport: transport), approach.count > 1 {
-                    let scaled = humanizedSamples(approach, speedFactor: speedFactor, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance)
+                    let scaled = humanizedSamples(approach, speedFactor: 1, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance, intersectionStopChance: transport.intersectionStopChance)
                     let arrived = await playSamples(
                         Array(scaled.dropFirst()),
                         routeID: routeID,
                         lastSuccessfulCoordinate: &lastSuccessfulCoordinate,
-                        stopWhen: { wanderGoRequested != nil }
+                        stopWhen: { wanderGoRequested != nil },
+                        liveSpeed: true
                     )
                     guard arrived else { return }
                     current = lastSuccessfulCoordinate ?? target
@@ -2620,6 +3485,7 @@ struct LocationSimulationView: View {
                         from: approach[approach.count - 2].coordinate,
                         to: approach[approach.count - 1].coordinate
                     )
+                    await MainActor.run { notifyIfEnabled("Reached the zone", "Starting to wander.") }
                 } else {
                     let code = await sendLocationUpdate(for: target)
                     guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
@@ -2651,11 +3517,17 @@ struct LocationSimulationView: View {
                 }
             }
 
+            var fetchedPlaces: [CLLocationCoordinate2D] = []
+            if await MainActor.run(body: { wanderVisitPlaces }) {
+                fetchedPlaces = await fetchPlaces(in: zone)
+            }
+            let knownPlaces = fetchedPlaces
+
             while !Task.isCancelled, LocationSimulationSession.shared.isCurrentRoute(routeID) {
                 var leg = upcoming
                 upcoming = nil
                 if leg == nil {
-                    leg = await wanderLeg(from: current, zone: zone, heading: heading, transport: transport)
+                    leg = await wanderLeg(from: current, zone: zone, heading: heading, transport: transport, places: knownPlaces)
                 }
 
                 guard let samples = leg, samples.count > 1 else {
@@ -2671,6 +3543,7 @@ struct LocationSimulationView: View {
                                 routePlaybackCoordinate = last
                                 startResendLoop(with: last)
                             }
+                            notifyIfEnabled("Wander stopped", "No route stays inside the zone.")
                             alertTitle = "Wander Stopped"
                             alertMessage = "Could not find a route that stays inside the zone. Try a larger zone or a spot with more streets."
                             showAlert = true
@@ -2686,14 +3559,15 @@ struct LocationSimulationView: View {
                 let newHeading = bearingDegrees(from: samples[samples.count - 2].coordinate, to: end)
                 // Compute the next leg while this one is playing.
                 let prefetch = Task {
-                    await wanderLeg(from: end, zone: zone, heading: newHeading, transport: transport)
+                    await wanderLeg(from: end, zone: zone, heading: newHeading, transport: transport, places: knownPlaces)
                 }
-                let scaled = humanizedSamples(samples, speedFactor: speedFactor, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance)
+                let scaled = humanizedSamples(samples, speedFactor: 1, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance, intersectionStopChance: transport.intersectionStopChance)
                 let finished = await playSamples(
                     Array(scaled.dropFirst()),
                     routeID: routeID,
                     lastSuccessfulCoordinate: &lastSuccessfulCoordinate,
-                    stopWhen: { wanderGoRequested != nil }
+                    stopWhen: { wanderGoRequested != nil },
+                    liveSpeed: true
                 )
                 guard finished else {
                     prefetch.cancel()
@@ -2702,9 +3576,10 @@ struct LocationSimulationView: View {
                 current = lastSuccessfulCoordinate ?? end
                 heading = newHeading
 
-                if humanize {
-                    // Short stop at each destination, ended early by a "Go" request.
-                    let pause = Double.random(in: 3...15)
+                let atPlace = samples.last?.isPlaceStop == true
+                if humanize || atPlace {
+                    // Short stop at each destination (longer at real places), ended early by a "Go" request.
+                    let pause = atPlace ? Double.random(in: 20...90) : Double.random(in: 3...15)
                     var waited = 0.0
                     var ticks = 0
                     while waited < pause,
@@ -2769,12 +3644,13 @@ struct LocationSimulationView: View {
                     continue
                 }
 
-                let scaled = humanizedSamples(samples, speedFactor: speedFactor, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance)
+                let scaled = humanizedSamples(samples, speedFactor: 1, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance, intersectionStopChance: transport.intersectionStopChance)
                 let finished = await playSamples(
                     Array(scaled.dropFirst()),
                     routeID: routeID,
                     lastSuccessfulCoordinate: &lastSuccessfulCoordinate,
-                    stopWhen: { wanderGoRequested != nil }
+                    stopWhen: { wanderGoRequested != nil },
+                    liveSpeed: true
                 )
                 guard finished else { return false }
                 if await MainActor.run(body: { wanderGoRequested != nil }) {
@@ -2808,6 +3684,7 @@ struct LocationSimulationView: View {
                 wanderGoPoints.removeAll { point in
                     targets.contains { $0.latitude == point.latitude && $0.longitude == point.longitude }
                 }
+                notifyIfEnabled("Arrived", "Parked at your destination.")
                 wanderParked = true
                 wanderStatusText = parkLimit > 0
                     ? "Parked. Resuming in \(Int((parkLimit / 60).rounded(.up))) min"
@@ -2870,16 +3747,17 @@ struct LocationSimulationView: View {
             targetDistance: RouteSimulationDefaults.pathSamplingDistance
         )
         let fallbackSpeed = route.expectedTravelTime > 0 ? route.distance / route.expectedTravelTime : 13.4
+        let samples: [RoutePlaybackSample]
         switch transport.mode {
         case .driving:
             // Same speed-limit lookup as "Play Route".
-            return await prefetchRoutePlaybackSamples(
+            samples = await prefetchRoutePlaybackSamples(
                 displayCoordinates: display,
                 fallbackSpeedMetersPerSecond: fallbackSpeed
             )
         case .moto:
             // Always at the chosen top speed, ignoring speed limits.
-            return buildPlaybackSamples(
+            samples = buildPlaybackSamples(
                 from: display,
                 speedWays: [],
                 fallbackSpeedMetersPerSecond: transport.topSpeed
@@ -2891,6 +3769,7 @@ struct LocationSimulationView: View {
                 fallbackSpeedMetersPerSecond: fallbackSpeed
             )
         }
+        return markIntersections(in: samples, route: route)
     }
 
     private func goLeg(
@@ -2911,27 +3790,36 @@ struct LocationSimulationView: View {
         return await routeSamples(for: route, transport: transport)
     }
 
-    /// Picks a destination ahead of the current heading (so the drive keeps
-    /// flowing instead of zig-zagging) and asks MapKit for a route, which
-    /// respects one-way streets. Routes that leave the zone, start with a
-    /// U-turn or take a big detour are discarded.
+    /// Picks a destination (a real place if enabled, otherwise ahead of the current heading
+    /// so the drive keeps flowing) and asks MapKit for a route, which respects one-way
+    /// streets. Routes that leave the zone, start with a U-turn or take a big detour are
+    /// discarded, and of a few valid candidates the one over the least-driven streets wins.
     private func wanderLeg(
         from start: CLLocationCoordinate2D,
         zone: WanderZoneShape,
         heading: CLLocationDirection?,
-        transport: WanderTravel
+        transport: WanderTravel,
+        places: [CLLocationCoordinate2D]
     ) async -> [RoutePlaybackSample]? {
         let startLocation = CLLocation(latitude: start.latitude, longitude: start.longitude)
         // After a manual trip outside the zone, come back in without the zone limits.
         let startsOutside = !zone.contains(start)
         let radius = zone.radius
+        let preferNew = await MainActor.run { wanderPreferNew }
+
+        var best: (route: MKRoute, score: Double, atPlace: Bool)?
+        var candidates = 0
 
         for attempt in 0..<10 {
             guard !Task.isCancelled else { return nil }
             let strict = attempt < 7
 
+            var atPlace = false
             let destination: CLLocationCoordinate2D
-            if let heading, !startsOutside, attempt < 6 {
+            if attempt < 7, let place = places.randomElement() {
+                destination = place
+                atPlace = true
+            } else if let heading, !startsOutside, attempt < 6 {
                 let angle = heading + Double.random(in: -100...100)
                 let lower = min(300 * transport.reach, radius * 0.4)
                 let upper = max(min(1200 * transport.reach, radius * 1.2), 350)
@@ -2959,7 +3847,8 @@ struct LocationSimulationView: View {
             let coordinates = route.polyline.coordinateArray
             guard coordinates.count > 1 else { continue }
 
-            let staysInside = coordinates.allSatisfy { zone.contains($0) }
+            let checkPoints = sampledRouteCoordinates(from: coordinates, targetDistance: 25)
+            let staysInside = checkPoints.allSatisfy { zone.contains($0) }
             guard staysInside || startsOutside else { continue }
 
             if strict && !startsOutside {
@@ -2977,10 +3866,19 @@ struct LocationSimulationView: View {
                 }
             }
 
-            let samples = await routeSamples(for: route, transport: transport)
-            if samples.count > 1 { return samples }
+            let score = preferNew ? visitScore(of: checkPoints) : 0
+            if best == nil || score < (best?.score ?? .infinity) {
+                best = (route, score, atPlace)
+            }
+            candidates += 1
+            if !preferNew || candidates >= 3 || score == 0 { break }
         }
-        return nil
+
+        guard let chosen = best else { return nil }
+        var samples = await routeSamples(for: chosen.route, transport: transport)
+        guard samples.count > 1 else { return nil }
+        if chosen.atPlace { samples[samples.count - 1].isPlaceStop = true }
+        return samples
     }
 
     private func sendLocationUpdate(for coordinate: CLLocationCoordinate2D) async -> Int32 {
