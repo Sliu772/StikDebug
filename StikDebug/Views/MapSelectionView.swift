@@ -199,10 +199,11 @@ private struct TripSummary {
     var text: String {
         let stopped = max(0, total - moving)
         let average = moving > 0 ? distance / moving * 3.6 : 0
-        return String(format: "Distance: %.1f km", distance / 1000)
-            + "\nTotal time: \(formatDuration(total))"
-            + "\nMoving: \(formatDuration(moving)) · Stopped: \(formatDuration(stopped))"
-            + String(format: "\nAverage moving speed: %.0f km/h", average)
+        let distanceLine = String(format: "Distance: %.1f km", distance / 1000)
+        let totalLine = "Total time: " + formatDuration(total)
+        let movingLine = "Moving: " + formatDuration(moving) + " · Stopped: " + formatDuration(stopped)
+        let speedLine = String(format: "Average moving speed: %.0f km/h", average)
+        return [distanceLine, totalLine, movingLine, speedLine].joined(separator: "\n")
     }
 }
 
@@ -2979,229 +2980,284 @@ struct LocationSimulationView: View {
         WanderProfileStore.save(wanderProfiles)
     }
 
-    private var wanderSheet: some View {
+    @ViewBuilder
+    private var wanderZoneSection: some View {
+        Section("Zone") {
+            Picker("Shape", selection: $wanderZoneKind) {
+                ForEach(WanderZoneKind.allCases) { kind in
+                    Text(kind.title).tag(kind)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if wanderZoneKind == .circle {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Radius")
+                        Spacer()
+                        Text("\(Int(wanderRadius)) m").foregroundStyle(.secondary)
+                    }
+                    Slider(value: $wanderRadius, in: 200...5000, step: 100)
+                }
+            } else {
+                HStack {
+                    Text("Corners: \(wanderPolygon.count)")
+                    Spacer()
+                    Button("Undo") { _ = wanderPolygon.popLast() }
+                        .buttonStyle(.borderless)
+                        .disabled(wanderPolygon.isEmpty)
+                    Button("Clear") { wanderPolygon = [] }
+                        .buttonStyle(.borderless)
+                        .disabled(wanderPolygon.isEmpty)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Tap the map to…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Picker("Tap the map to", selection: $wanderTapAction) {
+                    Text("Move pin").tag(WanderTapAction.pin)
+                    Text("Add corner").tag(WanderTapAction.corners)
+                    Text("Add no-go").tag(WanderTapAction.noGo)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if coordinate == nil {
+                Text("Tap the map to place the zone center.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("Save zone") {
+                    newZoneName = ""
+                    showSaveZone = true
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
+
+                if !wanderZones.isEmpty {
+                    Menu("Saved zones") {
+                        ForEach(wanderZones) { zone in
+                            Button("\(zone.name) · \(Int(zone.radius)) m") {
+                                applyWanderZone(zone)
+                            }
+                        }
+                        Divider()
+                        Menu("Delete") {
+                            ForEach(wanderZones) { zone in
+                                Button(zone.name, role: .destructive) {
+                                    deleteWanderZone(zone)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var wanderNoGoSection: some View {
+        Section("No-go areas") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("New no-go radius")
+                    Spacer()
+                    Text("\(Int(exclusionRadius)) m").foregroundStyle(.secondary)
+                }
+                Slider(value: $exclusionRadius, in: 50...500, step: 25)
+            }
+
+            ForEach(Array(wanderExclusions.enumerated()), id: \.offset) { item in
+                Text("No-go \(item.offset + 1) · \(Int(item.element.radius)) m")
+            }
+            .onDelete { wanderExclusions.remove(atOffsets: $0) }
+
+            if wanderExclusions.isEmpty {
+                Text("Choose “Add no-go” above and tap the map to block an area.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var wanderTravelSection: some View {
+        Section("Travel") {
+            Picker("Mode", selection: $wanderTransport) {
+                ForEach(WanderTransport.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if wanderTransport == .moto {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Top speed")
+                        Spacer()
+                        Text("\(Int(wanderTopSpeedKmh)) km/h").foregroundStyle(.secondary)
+                    }
+                    Slider(value: $wanderTopSpeedKmh, in: 30...120, step: 5)
+                }
+            }
+
+            if wanderTransport != .walking {
+                Toggle("Avoid highways & tolls", isOn: $wanderAvoidHighways)
+            }
+
+            Toggle("Travel from my location", isOn: $wanderTravelFromHere)
+        }
+    }
+
+    @ViewBuilder
+    private var wanderBehaviorSection: some View {
+        Section("Behavior") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Speed")
+                    Spacer()
+                    Text("\(Int(wanderSpeedFactor * 100))%").foregroundStyle(.secondary)
+                }
+                Slider(value: $wanderSpeedFactor, in: 0.5...1.5, step: 0.1)
+            }
+
+            Toggle("Natural pauses", isOn: $wanderHumanize)
+            Toggle("GPS drift", isOn: $wanderJitter)
+            Toggle("Notifications", isOn: $wanderNotify)
+            Toggle("Prefer new streets", isOn: $wanderPreferNew)
+            Toggle("Visit real places (gas, shops…)", isOn: $wanderVisitPlaces)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Stay at Go places")
+                    Spacer()
+                    Text(wanderParkMinutes == 0 ? "until I resume" : "\(Int(wanderParkMinutes)) min")
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $wanderParkMinutes, in: 0...60, step: 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var wanderProfilesSection: some View {
+        Section("Profiles") {
+            HStack {
+                Button("Save current…") {
+                    newProfileName = ""
+                    showSaveProfile = true
+                }
+                .buttonStyle(.borderless)
+
+                Spacer()
+
+                if !wanderProfiles.isEmpty {
+                    Menu("Load") {
+                        ForEach(wanderProfiles) { profile in
+                            Button(profile.name) { applyWanderProfile(profile) }
+                        }
+                        Divider()
+                        Menu("Delete") {
+                            ForEach(wanderProfiles) { profile in
+                                Button(profile.name, role: .destructive) {
+                                    deleteWanderProfile(profile)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var wanderHomeSection: some View {
+        Section("Home") {
+            if wanderHasHome {
+                HStack {
+                    Label(wanderHomeName.isEmpty ? "Home" : wanderHomeName, systemImage: "house.fill")
+                    Spacer()
+                    Button("Remove") { wanderHasHome = false }
+                        .buttonStyle(.borderless)
+                }
+            }
+
+            if !bookmarks.isEmpty {
+                Menu("Choose from bookmarks") {
+                    ForEach(bookmarks) { bookmark in
+                        Button(bookmark.name) {
+                            setWanderHome(name: bookmark.name, coordinate: bookmark.coordinate)
+                        }
+                    }
+                }
+            }
+
+            Button("Use the pin as home") {
+                if let pin = coordinate { setWanderHome(name: "Home", coordinate: pin) }
+            }
+            .buttonStyle(.borderless)
+            .disabled(coordinate == nil)
+        }
+    }
+
+    @ViewBuilder
+    private var wanderBackupSection: some View {
+        Section("Backup") {
+            ShareLink(
+                item: WanderBackupFile(data: makeBackupData()),
+                preview: SharePreview("StikDebug-wander-backup.json")
+            ) {
+                Label("Export settings", systemImage: "square.and.arrow.up")
+            }
+
+            Button("Import settings…", systemImage: "square.and.arrow.down") {
+                showBackupImporter = true
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private var wanderStartDisabled: Bool {
+        let busy = isBusy || isRouteRunning || wanderStarting
+        let missingPin = coordinate == nil
+        let missingCorners = wanderZoneKind == .polygon && wanderPolygon.count < 3
+        return !pairingExists || busy || missingPin || missingCorners
+    }
+
+    private var wanderStartButton: some View {
+        Button {
+            showWanderSheet = false
+            startWander()
+        } label: {
+            Text("Start Wander").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .padding()
+        .background(.bar)
+        .disabled(wanderStartDisabled)
+    }
+
+    @ViewBuilder
+    private var wanderFormContent: some View {
+        wanderZoneSection
+        wanderNoGoSection
+        wanderTravelSection
+        wanderBehaviorSection
+        wanderProfilesSection
+        wanderHomeSection
+        wanderBackupSection
+    }
+
+    private var wanderSheetBase: some View {
         NavigationStack {
             Form {
-                Section("Zone") {
-                    Picker("Shape", selection: $wanderZoneKind) {
-                        ForEach(WanderZoneKind.allCases) { kind in
-                            Text(kind.title).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    if wanderZoneKind == .circle {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Radius")
-                                Spacer()
-                                Text("\(Int(wanderRadius)) m").foregroundStyle(.secondary)
-                            }
-                            Slider(value: $wanderRadius, in: 200...5000, step: 100)
-                        }
-                    } else {
-                        HStack {
-                            Text("Corners: \(wanderPolygon.count)")
-                            Spacer()
-                            Button("Undo") { _ = wanderPolygon.popLast() }
-                                .buttonStyle(.borderless)
-                                .disabled(wanderPolygon.isEmpty)
-                            Button("Clear") { wanderPolygon = [] }
-                                .buttonStyle(.borderless)
-                                .disabled(wanderPolygon.isEmpty)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Tap the map to…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Picker("Tap the map to", selection: $wanderTapAction) {
-                            Text("Move pin").tag(WanderTapAction.pin)
-                            Text("Add corner").tag(WanderTapAction.corners)
-                            Text("Add no-go").tag(WanderTapAction.noGo)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
-                    if coordinate == nil {
-                        Text("Tap the map to place the zone center.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Button("Save zone") {
-                            newZoneName = ""
-                            showSaveZone = true
-                        }
-                        .buttonStyle(.borderless)
-
-                        Spacer()
-
-                        if !wanderZones.isEmpty {
-                            Menu("Saved zones") {
-                                ForEach(wanderZones) { zone in
-                                    Button("\(zone.name) · \(Int(zone.radius)) m") {
-                                        applyWanderZone(zone)
-                                    }
-                                }
-                                Divider()
-                                Menu("Delete") {
-                                    ForEach(wanderZones) { zone in
-                                        Button(zone.name, role: .destructive) {
-                                            deleteWanderZone(zone)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("No-go areas") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("New no-go radius")
-                            Spacer()
-                            Text("\(Int(exclusionRadius)) m").foregroundStyle(.secondary)
-                        }
-                        Slider(value: $exclusionRadius, in: 50...500, step: 25)
-                    }
-
-                    ForEach(Array(wanderExclusions.enumerated()), id: \.offset) { item in
-                        Text("No-go \(item.offset + 1) · \(Int(item.element.radius)) m")
-                    }
-                    .onDelete { wanderExclusions.remove(atOffsets: $0) }
-
-                    if wanderExclusions.isEmpty {
-                        Text("Choose “Add no-go” above and tap the map to block an area.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section("Travel") {
-                    Picker("Mode", selection: $wanderTransport) {
-                        ForEach(WanderTransport.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    if wanderTransport == .moto {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Top speed")
-                                Spacer()
-                                Text("\(Int(wanderTopSpeedKmh)) km/h").foregroundStyle(.secondary)
-                            }
-                            Slider(value: $wanderTopSpeedKmh, in: 30...120, step: 5)
-                        }
-                    }
-
-                    if wanderTransport != .walking {
-                        Toggle("Avoid highways & tolls", isOn: $wanderAvoidHighways)
-                    }
-
-                    Toggle("Travel from my location", isOn: $wanderTravelFromHere)
-                }
-
-                Section("Behavior") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Speed")
-                            Spacer()
-                            Text("\(Int(wanderSpeedFactor * 100))%").foregroundStyle(.secondary)
-                        }
-                        Slider(value: $wanderSpeedFactor, in: 0.5...1.5, step: 0.1)
-                    }
-
-                    Toggle("Natural pauses", isOn: $wanderHumanize)
-                    Toggle("GPS drift", isOn: $wanderJitter)
-                    Toggle("Notifications", isOn: $wanderNotify)
-                    Toggle("Prefer new streets", isOn: $wanderPreferNew)
-                    Toggle("Visit real places (gas, shops…)", isOn: $wanderVisitPlaces)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Stay at Go places")
-                            Spacer()
-                            Text(wanderParkMinutes == 0 ? "until I resume" : "\(Int(wanderParkMinutes)) min")
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $wanderParkMinutes, in: 0...60, step: 5)
-                    }
-                }
-
-                Section("Profiles") {
-                    HStack {
-                        Button("Save current…") {
-                            newProfileName = ""
-                            showSaveProfile = true
-                        }
-                        .buttonStyle(.borderless)
-
-                        Spacer()
-
-                        if !wanderProfiles.isEmpty {
-                            Menu("Load") {
-                                ForEach(wanderProfiles) { profile in
-                                    Button(profile.name) { applyWanderProfile(profile) }
-                                }
-                                Divider()
-                                Menu("Delete") {
-                                    ForEach(wanderProfiles) { profile in
-                                        Button(profile.name, role: .destructive) {
-                                            deleteWanderProfile(profile)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("Home") {
-                    if wanderHasHome {
-                        HStack {
-                            Label(wanderHomeName.isEmpty ? "Home" : wanderHomeName, systemImage: "house.fill")
-                            Spacer()
-                            Button("Remove") { wanderHasHome = false }
-                                .buttonStyle(.borderless)
-                        }
-                    }
-
-                    if !bookmarks.isEmpty {
-                        Menu("Choose from bookmarks") {
-                            ForEach(bookmarks) { bookmark in
-                                Button(bookmark.name) {
-                                    setWanderHome(name: bookmark.name, coordinate: bookmark.coordinate)
-                                }
-                            }
-                        }
-                    }
-
-                    Button("Use the pin as home") {
-                        if let pin = coordinate { setWanderHome(name: "Home", coordinate: pin) }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(coordinate == nil)
-                }
-
-                Section("Backup") {
-                    ShareLink(
-                        item: WanderBackupFile(data: makeBackupData()),
-                        preview: SharePreview("StikDebug-wander-backup.json")
-                    ) {
-                        Label("Export settings", systemImage: "square.and.arrow.up")
-                    }
-
-                    Button("Import settings…", systemImage: "square.and.arrow.down") {
-                        showBackupImporter = true
-                    }
-                    .buttonStyle(.borderless)
-                }
+                wanderFormContent
             }
             .navigationTitle("Wander")
             .navigationBarTitleDisplayMode(.inline)
@@ -3211,21 +3267,13 @@ struct LocationSimulationView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                Button {
-                    showWanderSheet = false
-                    startWander()
-                } label: {
-                    Text("Start Wander").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .padding()
-                .background(.bar)
-                .disabled(
-                    !pairingExists || isBusy || isRouteRunning || wanderStarting ||
-                    coordinate == nil || (wanderZoneKind == .polygon && wanderPolygon.count < 3)
-                )
+                wanderStartButton
             }
+        }
+    }
+
+    private var wanderSheetAlerts: some View {
+        wanderSheetBase
             .alert("Save Zone", isPresented: $showSaveZone) {
                 TextField("Name", text: $newZoneName)
                 Button("Save") { saveWanderZone() }
@@ -3240,25 +3288,28 @@ struct LocationSimulationView: View {
             } message: {
                 Text("Saves the travel and behavior settings.")
             }
+            .alert("Settings backup", isPresented: $showBackupMessage) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(backupMessage)
+            }
+    }
+
+    private var wanderSheet: some View {
+        wanderSheetAlerts
             .onChange(of: wanderZoneKind) { _, newValue in
                 wanderTapAction = newValue == .polygon ? .corners : .pin
             }
             .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json]) { result in
                 importBackup(result)
             }
-            .alert("Settings backup", isPresented: $showBackupMessage) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text(backupMessage)
+            .presentationDetents([.height(320), .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .height(320)))
+            .onAppear { wanderMode = true }
+            .onDisappear {
+                wanderMode = false
+                wanderTapAction = .pin
             }
-        }
-        .presentationDetents([.height(320), .large])
-        .presentationBackgroundInteraction(.enabled(upThrough: .height(320)))
-        .onAppear { wanderMode = true }
-        .onDisappear {
-            wanderMode = false
-            wanderTapAction = .pin
-        }
     }
 
     private func resetWanderState() {
