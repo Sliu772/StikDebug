@@ -1496,6 +1496,10 @@ struct LocationSimulationView: View {
     @State private var runPaused = false
     @State private var tripStart: Date?
     @State private var tripDistance: Double = 0
+    @State private var tripMoving: Double = 0
+    @State private var wanderLegEnd: CLLocationCoordinate2D?
+    @State private var wanderLegIsPlace = false
+    @State private var wanderRunTransport: WanderTransport = .driving
     @State private var visitedCells: [String: Int] = [:]
     @State private var showBackupMessage = false
     @State private var backupMessage = ""
@@ -1704,6 +1708,15 @@ struct LocationSimulationView: View {
                         ForEach(Array(wanderGoPoints.enumerated()), id: \.offset) { item in
                             Marker("Go \(item.offset + 1)", coordinate: item.element)
                                 .tint(.orange)
+                        }
+                        if let wanderLegEnd {
+                            if wanderLegIsPlace {
+                                Marker("Place", systemImage: "mappin", coordinate: wanderLegEnd)
+                                    .tint(.purple)
+                            } else {
+                                Marker("Next", systemImage: "flag.checkered", coordinate: wanderLegEnd)
+                                    .tint(.purple)
+                            }
                         }
                     } else if let coordinate {
                         Marker("Pin", coordinate: coordinate)
@@ -2120,9 +2133,13 @@ struct LocationSimulationView: View {
 
     @ViewBuilder
     private var wanderRunningControls: some View {
-        Text(runPaused ? "Paused" : (wanderStatusText ?? (wanderParked ? "Parked" : "Wandering…")))
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+        wanderDashboard
+
+        if let wanderStatusText, !runPaused {
+            Text(wanderStatusText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
 
         HStack(spacing: 8) {
             Image(systemName: "speedometer")
@@ -2234,6 +2251,8 @@ struct LocationSimulationView: View {
                     .labelStyle(.iconOnly)
             }
         }
+        .padding(14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private func simulate() {
@@ -2308,6 +2327,7 @@ struct LocationSimulationView: View {
         guard pairingExists, !isBusy else { return }
         showTripSummaryIfNeeded()
         runPaused = false
+        wanderLegEnd = nil
         sendRetryText = nil
         wanderStatusText = nil
         routeLoadTask?.cancel()
@@ -2513,6 +2533,7 @@ struct LocationSimulationView: View {
         routeTrail = []
         tripStart = Date()
         tripDistance = 0
+        tripMoving = 0
         runPaused = false
         if let firstSample = original.first { recordTrail(firstSample.coordinate) }
         routePlaybackTask = Task {
@@ -2690,13 +2711,16 @@ struct LocationSimulationView: View {
     }
 
     private func recordTrail(_ coordinate: CLLocationCoordinate2D) {
+        let now = Date()
         if let last = routeTrail.last {
             let moved = metersBetween(last.coordinate, coordinate)
             guard moved >= 8 else { return }
             tripDistance += moved
+            let gap = now.timeIntervalSince(last.time)
+            if gap <= 20 { tripMoving += gap }
         }
         routeTrail.append(
-            TrailPoint(latitude: coordinate.latitude, longitude: coordinate.longitude, time: Date())
+            TrailPoint(latitude: coordinate.latitude, longitude: coordinate.longitude, time: now)
         )
         if routeTrail.count > 20_000 { routeTrail.removeFirst(5_000) }
         visitedCells[visitCellKey(coordinate), default: 0] += 1
@@ -2704,7 +2728,7 @@ struct LocationSimulationView: View {
 
     @ViewBuilder
     private var liveStats: some View {
-        if isRouteRunning, let start = tripStart {
+        if isRouteRunning, wanderZoneCenter == nil, let start = tripStart {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(liveStatsText(start: start, now: context.date))
                     .font(.footnote.monospacedDigit())
@@ -2728,6 +2752,114 @@ struct LocationSimulationView: View {
             ? String(format: "%d:%02d:%02d", elapsed / 3600, (elapsed % 3600) / 60, elapsed % 60)
             : String(format: "%d:%02d", elapsed / 60, elapsed % 60)
         return String(format: "%.0f km/h · %.1f km · ", speed, tripDistance / 1000) + clock
+    }
+
+    private func currentSpeedKmh(now: Date) -> Double {
+        guard !runPaused, routeTrail.count > 1 else { return 0 }
+        let last = routeTrail[routeTrail.count - 1]
+        let previous = routeTrail[routeTrail.count - 2]
+        let gap = last.time.timeIntervalSince(previous.time)
+        guard now.timeIntervalSince(last.time) < 8, gap > 0 else { return 0 }
+        return metersBetween(previous.coordinate, last.coordinate) / gap * 3.6
+    }
+
+    private func clockString(_ seconds: Double) -> String {
+        let total = Int(max(0, seconds))
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private var dashboardModeIcon: String {
+        switch wanderRunTransport {
+        case .driving: return "car.fill"
+        case .moto: return "scooter"
+        case .walking: return "figure.walk"
+        }
+    }
+
+    private var dashboardModeTitle: String {
+        wanderRunTransport.title
+    }
+
+    private func dashboardState(speed: Double) -> (text: String, icon: String) {
+        if runPaused { return ("Paused", "pause.circle.fill") }
+        if wanderParked { return ("Parked", "parkingsign.circle.fill") }
+        if speed < 1 { return ("Stopped", "hourglass") }
+        return ("Moving", "location.fill")
+    }
+
+    private func nextStopText(now: Date) -> String? {
+        guard let end = wanderLegEnd, let here = routePlaybackCoordinate else { return nil }
+        let distance = metersBetween(here, end)
+        let amount = distance >= 1000
+            ? String(format: "%.1f km", distance / 1000)
+            : String(format: "%.0f m", distance)
+        return (wanderLegIsPlace ? "Next place: " : "Next stop: ") + amount
+    }
+
+    private func dashboardHeader(speed: Double, elapsed: Double) -> some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(String(format: "%.0f", speed))
+                    .font(.system(size: 40, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text("km/h")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                Label(String(format: "%.1f km", tripDistance / 1000), systemImage: "ruler")
+                Label(clockString(elapsed), systemImage: "clock")
+            }
+            .font(.subheadline.monospacedDigit())
+        }
+    }
+
+    private func dashboardStatusRow(speed: Double) -> some View {
+        let state = dashboardState(speed: speed)
+        return HStack {
+            Label(state.text, systemImage: state.icon)
+            Spacer()
+            Label(dashboardModeTitle, systemImage: dashboardModeIcon)
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+
+    private func dashboardTimesRow(elapsed: Double) -> some View {
+        let stopped = max(0, elapsed - tripMoving)
+        return HStack {
+            Label("Moving " + clockString(tripMoving), systemImage: "play.circle")
+            Spacer()
+            Label("Stopped " + clockString(stopped), systemImage: "pause.circle")
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func dashboardContent(now: Date) -> some View {
+        let speed = currentSpeedKmh(now: now)
+        let elapsed = tripStart.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        VStack(alignment: .leading, spacing: 8) {
+            dashboardHeader(speed: speed, elapsed: elapsed)
+            dashboardStatusRow(speed: speed)
+            dashboardTimesRow(elapsed: elapsed)
+            if let next = nextStopText(now: now) {
+                Label(next, systemImage: wanderLegIsPlace ? "mappin.circle.fill" : "flag.checkered")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var wanderDashboard: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            dashboardContent(now: context.date)
+        }
     }
 
     /// Average number of times the route's streets were already driven (lower = newer).
@@ -2864,6 +2996,7 @@ struct LocationSimulationView: View {
         routeTrail = []
         tripStart = nil
         tripDistance = 0
+        tripMoving = 0
         visitedCells = [:]
     }
 
@@ -3312,6 +3445,7 @@ struct LocationSimulationView: View {
     }
 
     private func resetWanderState() {
+        wanderLegEnd = nil
         wanderStatusText = nil
         wanderZoneCenter = nil
         wanderActivePolygon = []
@@ -3474,11 +3608,13 @@ struct LocationSimulationView: View {
             routeTrail = []
             tripStart = Date()
             tripDistance = 0
+            tripMoving = 0
             runPaused = false
             recordTrail(first)
             wanderGoPoints = []
             wanderZoneCenter = zone.center
             wanderActivePolygon = zone.polygon
+            wanderRunTransport = transport.mode
             wanderStatusText = nil
             if let origin, approachTo != nil {
                 let km = CLLocation(latitude: origin.latitude, longitude: origin.longitude)
@@ -3520,6 +3656,10 @@ struct LocationSimulationView: View {
 
             // First travel from where the phone is to the zone, then start wandering.
             if let target = approachTo {
+                await MainActor.run {
+                    wanderLegEnd = target
+                    wanderLegIsPlace = false
+                }
                 if let approach = await goLeg(from: start, to: target, transport: transport), approach.count > 1 {
                     let scaled = humanizedSamples(approach, speedFactor: 1, humanize: humanize, stopSpacing: transport.stopSpacing, rampDistance: transport.rampDistance, intersectionStopChance: transport.intersectionStopChance)
                     let arrived = await playSamples(
@@ -3606,6 +3746,11 @@ struct LocationSimulationView: View {
                 emptyRounds = 0
 
                 let end = samples[samples.count - 1].coordinate
+                let endIsPlace = samples.last?.isPlaceStop == true
+                await MainActor.run {
+                    wanderLegEnd = end
+                    wanderLegIsPlace = endIsPlace
+                }
                 let newHeading = bearingDegrees(from: samples[samples.count - 2].coordinate, to: end)
                 // Compute the next leg while this one is playing.
                 let prefetch = Task {
@@ -3679,6 +3824,10 @@ struct LocationSimulationView: View {
 
             var interrupted = false
             for (index, target) in targets.enumerated() {
+                await MainActor.run {
+                    wanderLegEnd = target
+                    wanderLegIsPlace = false
+                }
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID),
                       let from = lastSuccessfulCoordinate else {
                     return false
@@ -3735,6 +3884,7 @@ struct LocationSimulationView: View {
                     targets.contains { $0.latitude == point.latitude && $0.longitude == point.longitude }
                 }
                 notifyIfEnabled("Arrived", "Parked at your destination.")
+                wanderLegEnd = nil
                 wanderParked = true
                 wanderStatusText = parkLimit > 0
                     ? "Parked. Resuming in \(Int((parkLimit / 60).rounded(.up))) min"
