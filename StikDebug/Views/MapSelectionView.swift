@@ -10,6 +10,10 @@ import MapKit
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
+import AVFoundation
+import AVKit
+import CoreMedia
+import CoreVideo
 
 private struct CoordinateSnapshot: Equatable {
     let latitude: Double
@@ -138,6 +142,302 @@ private final class OneShotLocationProvider: NSObject, CLLocationManagerDelegate
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in self.finish(self.recentKnownLocation()) }
+    }
+}
+
+/// What the floating window shows.
+private struct FloatingSnapshot {
+    var speedKmh: Double
+    var distanceKm: Double
+    var elapsed: String
+    var moving: String
+    var stopped: String
+    var stateText: String
+    var modeTitle: String
+    var nextText: String?
+}
+
+/// Draws the floating panel with Core Graphics (CPU only, so it also works in the background).
+private enum FloatingPanelRenderer {
+    static func render(_ snapshot: FloatingSnapshot, size: CGSize) -> CVPixelBuffer? {
+        let attributes: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ]
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            Int(size.width),
+            Int(size.height),
+            kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary,
+            &created
+        )
+        guard let buffer = created else { return nil }
+
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let context = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer),
+            width: Int(size.width),
+            height: Int(size.height),
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        // Flip so UIKit text drawing uses a top-left origin.
+        context.translateBy(x: 0, y: size.height)
+        context.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(context)
+        draw(snapshot, size: size)
+        UIGraphicsPopContext()
+        return buffer
+    }
+
+    private static func text(
+        _ string: String,
+        in rect: CGRect,
+        size: CGFloat,
+        weight: UIFont.Weight,
+        color: UIColor,
+        alignment: NSTextAlignment = .left
+    ) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: size, weight: weight),
+            .foregroundColor: color,
+            .paragraphStyle: style
+        ]
+        (string as NSString).draw(in: rect, withAttributes: attributes)
+    }
+
+    private static func stateColor(_ state: String) -> UIColor {
+        switch state {
+        case "Moving": return UIColor.systemGreen
+        case "Paused": return UIColor.systemYellow
+        case "Parked": return UIColor.systemCyan
+        default: return UIColor.systemOrange
+        }
+    }
+
+    private static func draw(_ snapshot: FloatingSnapshot, size: CGSize) {
+        UIColor(white: 0.07, alpha: 1).setFill()
+        UIRectFill(CGRect(origin: .zero, size: size))
+
+        let gray = UIColor(white: 0.65, alpha: 1)
+
+        text(String(format: "%.0f", snapshot.speedKmh),
+             in: CGRect(x: 36, y: 4, width: 380, height: 190),
+             size: 160, weight: .bold, color: .white)
+        text("km/h",
+             in: CGRect(x: 40, y: 178, width: 200, height: 40),
+             size: 32, weight: .medium, color: gray)
+
+        text(String(format: "%.1f km", snapshot.distanceKm),
+             in: CGRect(x: 380, y: 36, width: 304, height: 60),
+             size: 48, weight: .semibold, color: .white, alignment: .right)
+        text(snapshot.elapsed,
+             in: CGRect(x: 380, y: 100, width: 304, height: 60),
+             size: 48, weight: .semibold, color: .white, alignment: .right)
+        text(snapshot.modeTitle,
+             in: CGRect(x: 380, y: 166, width: 304, height: 44),
+             size: 32, weight: .medium, color: gray, alignment: .right)
+
+        text(snapshot.stateText,
+             in: CGRect(x: 36, y: 232, width: 648, height: 56),
+             size: 44, weight: .bold, color: stateColor(snapshot.stateText))
+        text("Moving " + snapshot.moving + "    Stopped " + snapshot.stopped,
+             in: CGRect(x: 36, y: 296, width: 648, height: 40),
+             size: 30, weight: .medium, color: gray)
+        if let next = snapshot.nextText {
+            text(next,
+                 in: CGRect(x: 36, y: 346, width: 648, height: 40),
+                 size: 32, weight: .medium, color: .white)
+        }
+    }
+}
+
+/// A floating Picture-in-Picture window that shows the run while you are in another app.
+@MainActor
+private final class FloatingPanel: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    static let shared = FloatingPanel()
+
+    private let size = CGSize(width: 720, height: 405)
+    private let displayLayer = AVSampleBufferDisplayLayer()
+    private var pip: AVPictureInPictureController?
+    private var timer: Timer?
+    private var snapshot: (() -> FloatingSnapshot)?
+    private var setPaused: ((Bool) -> Void)?
+    private var isPaused: (() -> Bool)?
+    nonisolated(unsafe) private var pausedFlag = false
+
+    func start(
+        snapshot: @escaping () -> FloatingSnapshot,
+        setPaused: @escaping (Bool) -> Void,
+        isPaused: @escaping () -> Bool
+    ) {
+        stop()
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+
+        self.snapshot = snapshot
+        self.setPaused = setPaused
+        self.isPaused = isPaused
+
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback {
+            try? session.setCategory(.playback, options: .mixWithOthers)
+        }
+        try? session.setActive(true)
+
+        displayLayer.videoGravity = .resizeAspect
+        attachLayerToWindow()
+
+        var timebase: CMTimebase?
+        CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
+        if let timebase {
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(timebase, rate: 1)
+            displayLayer.controlTimebase = timebase
+        }
+
+        let source = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: displayLayer,
+            playbackDelegate: self
+        )
+        let controller = AVPictureInPictureController(contentSource: source)
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        pip = controller
+
+        pushFrame()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pushFrame() }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        if let pip, pip.isPictureInPictureActive { pip.stopPictureInPicture() }
+        pip = nil
+        displayLayer.flushAndRemoveImage()
+        displayLayer.removeFromSuperlayer()
+        snapshot = nil
+        setPaused = nil
+        isPaused = nil
+    }
+
+    func showWindow() {
+        guard let pip, pip.isPictureInPicturePossible, !pip.isPictureInPictureActive else { return }
+        pip.startPictureInPicture()
+    }
+
+    func hideWindow() {
+        if let pip, pip.isPictureInPictureActive { pip.stopPictureInPicture() }
+    }
+
+    /// The layer has to live in the window for iOS to allow Picture-in-Picture; it sits
+    /// behind all the app's content, so it is never seen.
+    private func attachLayerToWindow() {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        guard let window else { return }
+        displayLayer.frame = window.bounds
+        window.layer.insertSublayer(displayLayer, at: 0)
+    }
+
+    private func pushFrame() {
+        guard let snapshot else { return }
+        pausedFlag = isPaused?() ?? false
+        guard let pixels = FloatingPanelRenderer.render(snapshot(), size: size),
+              let sample = makeSampleBuffer(from: pixels) else { return }
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            displayLayer.flush()
+        }
+        displayLayer.enqueue(sample)
+        pip?.invalidatePlaybackState()
+    }
+
+    private func makeSampleBuffer(from pixels: CVPixelBuffer) -> CMSampleBuffer? {
+        var format: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixels,
+            formatDescriptionOut: &format
+        )
+        guard let format else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 1),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        var created: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixels,
+            formatDescription: format,
+            sampleTiming: &timing,
+            sampleBufferOut: &created
+        )
+        guard let sample = created,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+              CFArrayGetCount(attachments) > 0 else { return nil }
+
+        let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+        CFDictionarySetValue(
+            dictionary,
+            Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+            Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+        )
+        return sample
+    }
+
+    // MARK: AVPictureInPictureSampleBufferPlaybackDelegate
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        setPlaying playing: Bool
+    ) {
+        pausedFlag = !playing
+        Task { @MainActor in self.setPaused?(!playing) }
+    }
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> Bool {
+        pausedFlag
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        didTransitionToRenderSize newRenderSize: CMVideoDimensions
+    ) {}
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        skipByInterval skipInterval: CMTime,
+        completion completionHandler: @escaping @Sendable () -> Void
+    ) {
+        completionHandler()
     }
 }
 
@@ -1473,6 +1773,8 @@ struct LocationSimulationView: View {
     @AppStorage("wander.homeLon") private var wanderHomeLon: Double = 0
     @AppStorage("wander.preferNew") private var wanderPreferNew = true
     @AppStorage("wander.visitPlaces") private var wanderVisitPlaces = false
+    @AppStorage("wander.floating") private var wanderFloating = true
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("wander.exclusionRadius") private var exclusionRadius: Double = 150
     @AppStorage("wander.zoneKind") private var wanderZoneKind: WanderZoneKind = .circle
     @State private var wanderPolygon: [CLLocationCoordinate2D] = []
@@ -2253,6 +2555,14 @@ struct LocationSimulationView: View {
         }
         .padding(14)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .onChange(of: scenePhase) { _, phase in
+            guard isRouteRunning, wanderFloating else { return }
+            if phase == .active {
+                FloatingPanel.shared.hideWindow()
+            } else {
+                FloatingPanel.shared.showWindow()
+            }
+        }
     }
 
     private func simulate() {
@@ -2328,6 +2638,7 @@ struct LocationSimulationView: View {
         showTripSummaryIfNeeded()
         runPaused = false
         wanderLegEnd = nil
+        stopFloatingPanel()
         sendRetryText = nil
         wanderStatusText = nil
         routeLoadTask?.cancel()
@@ -2535,6 +2846,7 @@ struct LocationSimulationView: View {
         tripDistance = 0
         tripMoving = 0
         runPaused = false
+        startFloatingPanel()
         if let firstSample = original.first { recordTrail(firstSample.coordinate) }
         routePlaybackTask = Task {
             var lastSuccessfulCoordinate: CLLocationCoordinate2D? = original.first?.coordinate
@@ -2581,6 +2893,7 @@ struct LocationSimulationView: View {
             await MainActor.run {
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
                 routePlaybackTask = nil
+                stopFloatingPanel()
                 showTripSummaryIfNeeded()
                 notifyIfEnabled("Route finished", "The simulated route reached its end.")
                 // The route has ended; while it stays set, isRouteRunning keeps
@@ -2691,6 +3004,7 @@ struct LocationSimulationView: View {
                         startResendLoop(with: fallback)
                     }
                     notifyIfEnabled("Simulation stopped", "Lost connection to the device.")
+                    stopFloatingPanel()
                     alertTitle = "Route Simulation Failed"
                     alertMessage = "Could not continue route simulation (error \(code))."
                     connectionErrorMessage = "Code \(code): Could not continue route simulation."
@@ -2752,6 +3066,36 @@ struct LocationSimulationView: View {
             ? String(format: "%d:%02d:%02d", elapsed / 3600, (elapsed % 3600) / 60, elapsed % 60)
             : String(format: "%d:%02d", elapsed / 60, elapsed % 60)
         return String(format: "%.0f km/h · %.1f km · ", speed, tripDistance / 1000) + clock
+    }
+
+    private func makeFloatingSnapshot() -> FloatingSnapshot {
+        let now = Date()
+        let speed = currentSpeedKmh(now: now)
+        let elapsed = tripStart.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        let state = dashboardState(speed: speed)
+        return FloatingSnapshot(
+            speedKmh: speed,
+            distanceKm: tripDistance / 1000,
+            elapsed: clockString(elapsed),
+            moving: clockString(tripMoving),
+            stopped: clockString(max(0, elapsed - tripMoving)),
+            stateText: state.text,
+            modeTitle: dashboardModeTitle,
+            nextText: nextStopText(now: now)
+        )
+    }
+
+    private func startFloatingPanel() {
+        guard wanderFloating else { return }
+        FloatingPanel.shared.start(
+            snapshot: { makeFloatingSnapshot() },
+            setPaused: { paused in runPaused = paused },
+            isPaused: { runPaused }
+        )
+    }
+
+    private func stopFloatingPanel() {
+        FloatingPanel.shared.stop()
     }
 
     private func currentSpeedKmh(now: Date) -> Double {
@@ -3262,6 +3606,7 @@ struct LocationSimulationView: View {
             Toggle("GPS drift", isOn: $wanderJitter)
             Toggle("Notifications", isOn: $wanderNotify)
             Toggle("Prefer new streets", isOn: $wanderPreferNew)
+            Toggle("Floating window when I leave", isOn: $wanderFloating)
             Toggle("Visit real places (gas, shops…)", isOn: $wanderVisitPlaces)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -3446,6 +3791,7 @@ struct LocationSimulationView: View {
 
     private func resetWanderState() {
         wanderLegEnd = nil
+        stopFloatingPanel()
         wanderStatusText = nil
         wanderZoneCenter = nil
         wanderActivePolygon = []
@@ -3610,6 +3956,7 @@ struct LocationSimulationView: View {
             tripDistance = 0
             tripMoving = 0
             runPaused = false
+            startFloatingPanel()
             recordTrail(first)
             wanderGoPoints = []
             wanderZoneCenter = zone.center
